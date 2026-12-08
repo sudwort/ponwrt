@@ -1,0 +1,101 @@
+name: Build PonWrt (Nokia XG-040G-MF)
+
+on:
+  workflow_dispatch:      # 手动点 Run workflow 触发
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: 恢复 ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-ponwrt-an7583-${{ github.sha }}
+          restore-keys: ccache-ponwrt-an7583-
+
+      - name: 更新 feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 清理 HG5382A 专用定制
+        run: |
+          # 本仓库 fork 里的 files/ 是针对 FiberHome HG5382A 的口序定制
+          # （lan1=2.5G / lan2=mgmt 10.0.0.30 / lan3+4=br-lan）。
+          # XG-040G-MF 网口布局完全不同，套用会配错网口，故编译前移除，
+          # 让 MF 使用源码默认的 02_network 网络配置。
+          rm -rf files
+          echo '已移除 HG5382A 专用 files/，MF 使用默认网络配置'
+
+      - name: 生成配置
+        run: |
+          cp configs/an7583.config .config
+          # 开启 ccache 加速（官方 config 默认关闭）
+          sed -i 's|^# CONFIG_CCACHE is not set$|CONFIG_CCACHE=y|' .config
+          echo 'CONFIG_CCACHE_DIR="/home/runner/.ccache"' >> .config
+          make defconfig
+          echo '--- 硬校验：目标设备与关键选项 ---'
+          grep -q '^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_nokia_xg-040g-mf=y$' .config || { echo '::error::mf 设备未启用'; exit 1; }
+          grep -q '^CONFIG_TARGET_DEVICE_airoha_an7583_DEVICE_nokia_xg-040g-mf-ubi=y$' .config || { echo '::error::mf-ubi 设备未启用'; exit 1; }
+          grep -q '^CONFIG_CCACHE=y$' .config || { echo '::error::ccache 未启用'; exit 1; }
+          grep -E '^CONFIG_TARGET_DEVICE_.*_DEVICE_(nokia_xg-040g-mf|nokia_xg-040g-mf-ubi)=y$' .config
+          echo '--- 中文语言 ---'
+          grep '^CONFIG_LUCI_LANG_zh_Hans=' .config
+
+      - name: 下载源码包
+        run: make download -j"$(nproc)"
+
+      - name: 编译
+        run: |
+          export CCACHE_DIR=/home/runner/.ccache
+          export CCACHE_MAXSIZE=5G
+          ccache -z
+          make -j"$(nproc)" 2>&1 | tail -n 3000
+          echo '--- ccache 统计 ---'
+          ccache -s || true
+
+      - name: 收集产物
+        run: |
+          mkdir -p artifacts
+          # 两个变体：标准版 + UBI 版，只要 sysupgrade/itb 镜像
+          find bin/targets/airoha/an7583 -type f \
+            \( -name '*nokia_xg-040g-mf*squashfs-sysupgrade*.bin' \
+               -o -name '*nokia_xg-040g-mf*ubi*.bin' \
+               -o -name '*nokia_xg-040g-mf*.itb' \
+               -o -name '*nokia_xg-040g-mf*.img' \) \
+            -exec cp {} artifacts/ \;
+          cp bin/targets/airoha/an7583/packages.manifest artifacts/ 2>/dev/null || true
+          echo '--- 产物清单 ---'
+          ls -lh artifacts/
+          # 至少要有 mf 和 mf-ubi 各一个镜像
+          n=$(find artifacts -type f \( -name '*.bin' -o -name '*.itb' -o -name '*.img' \) | wc -l)
+          echo "镜像文件数: $n"
+          test "$n" -ge 2 || { echo '::error::镜像少于2个，可能只编出一个变体'; exit 1; }
+          sha256sum artifacts/* > artifacts/sha256sums
+
+      - name: 上传固件
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-an7583-xg040g-mf
+          path: artifacts/
+          retention-days: 30
