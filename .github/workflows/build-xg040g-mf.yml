@@ -2,6 +2,9 @@ name: Build PonWrt (Nokia XG-040G-MF)
 
 on:
   workflow_dispatch:      # 手动点 Run workflow 触发
+  push:
+    branches: [master]
+    paths: ['.github/workflows/build-xg040g-mf.yml']
 
 jobs:
   build:
